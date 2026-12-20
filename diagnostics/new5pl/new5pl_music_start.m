@@ -16,7 +16,7 @@ function [theta_s, r_s, info_s] = new5pl_music_start(Y_full, W_comb, P)
 %   is copied here but the two local functions below, which another file
 %   cannot reach.
 %
-%   DRAFT. This file was written as text. It has not been parsed or run.
+%   Written as text; run 2026-11-18 and 2026-11-19 at commit 9a6cd87 of this repository.
 %
 %   INPUTS
 %     Y_full   N_RF x N x K_s compressed snapshots of the trial

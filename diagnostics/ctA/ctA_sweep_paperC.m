@@ -9,7 +9,7 @@ function out = ctA_sweep_paperC(P, snr_vec, N_MC, ref_dump, out_dir, stamp, cfg)
 %   and its reason is in CTA_EDITS.md, and the registration in CTA_SPEC.md,
 %   of sessions/2026-10-29_CTA-spec in paperC-lab.
 %
-%   DRAFT. This file was written as text. It has not been parsed or run.
+%   Written as text; run 2026-10-31 at commit 317269b of this repository.
 %
 %   The estimator and its helpers are the unchanged copies in this folder.
 %   A trial is the trial of the production chain with the same seed and SNR:

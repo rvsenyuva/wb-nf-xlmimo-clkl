@@ -79,7 +79,7 @@ function P = setup_production_P(varargin)
 %  Date     : May 2026  (v2: CSV fix, restricted mode, G_r=128)
 %  Ref      : Paper C Phase 3, Tasks 12.1-12.6 (Roadmap v13 Sec.9).
 %  Called by: run_monte_carlo_paperC.m, wb_crb_multipath_sweep.m,
-%             wb_crb_geometric_sweep.m
+%             a bandwidth-sweep CRB script (not in this repository)
 
 % =========================================================================
 %  INPUT HANDLING

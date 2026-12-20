@@ -1,20 +1,20 @@
-function fig7_crb_geodiv_bw()
-%FIG7_CRB_GEODIV_BW  Publication-quality plot of geometric diversity CRB (Fig 7).
+function fig7_crb_r_bw_m()
+%FIG7_CRB_R_BW_M  Plot of sqrt-CRB_r vs bandwidth for M in {32, 64, 128} (Fig 7 of earlier versions).
 %
 %  sqrt-CRB on range vs OFDM bandwidth B, for M in {32, 64, 128}.
 %  d=1, N_RF=8, SNR=10 dB, theta=35 deg, r=5.0 m.
-%  Demonstrates: (1) geometric diversity gain (~9 dB over 50->400 MHz),
+%  Shows: (1) the change of sqrt-CRB_r from 50 to 400 MHz (~9 dB),
 %  (2) M-doubling gap (~12 dB) dominates the bandwidth gain.
 %
-%  Source CSV : wb_crb_geodiv_sweep_20260520_184631.csv
+%  Source CSV : wb_crb_r_bw_m_sweep_20260520_184631.csv
 %               (18 rows x 7 cols; 3 M x 6 BW pts)
 %               Located in: src/results/ (repo root results folder)
-%  Output PDF : fig7_crb_geodiv_bw.pdf  (single-column, 8.8 cm x 6.5 cm)
+%  Output PDF : fig7_crb_r_bw_m.pdf  (single-column, 8.8 cm x 6.5 cm)
 %
 %  Locked anchors (CSV-verified):
-%    M=32  geodiv gain 50->400 MHz = 9.047 dB
-%    M=64  geodiv gain 50->400 MHz = 9.125 dB
-%    M=128 geodiv gain 50->400 MHz = 9.174 dB
+%    M=32  change 50->400 MHz = 9.047 dB
+%    M=64  change 50->400 MHz = 9.125 dB
+%    M=128 change 50->400 MHz = 9.174 dB
 %    M=32 -> M=64  gap @ B=400 MHz = 11.733 dB
 %    M=64 -> M=128 gap @ B=400 MHz = 12.629 dB
 %
@@ -35,13 +35,13 @@ function fig7_crb_geodiv_bw()
 % =========================================================================
 %  0.  CSV name and path
 % =========================================================================
-csv_name   = 'wb_crb_geodiv_sweep_20260520_184631.csv';
+csv_name   = 'wb_crb_r_bw_m_sweep_20260520_184631.csv';
 script_dir = fileparts(mfilename('fullpath'));
 
-% Primary: results/paperC_phase3_fig7_crb_geodiv_v1/
+% Primary: results/paperC_phase3_fig7_crb_r_bw_m_v1/
 % (script lives at plotting/; CSV lives at results/paperC_.../; one level up)
 csv_path = fullfile(script_dir, '..', 'results', ...
-                    'paperC_phase3_fig7_crb_geodiv_v1', csv_name);
+                    'paperC_phase3_fig7_crb_r_bw_m_v1', csv_name);
 if ~isfile(csv_path)
     % Fallback: same directory as script (manual copy)
     csv_path = fullfile(script_dir, csv_name);
@@ -74,7 +74,7 @@ for ii = 1:3
     idx128_lo = abs(crb(ii).B_mhz - 400) < 1e-6;
     gain_50_400 = 20*log10(crb(ii).r(idx50) / crb(ii).r(idx400));
     ref_gain = [9.047, 9.125, 9.174];
-    fprintf('fig7: M=%3d  geodiv gain 50->400 MHz = %.3f dB  (ref %.3f)  %s\n', ...
+    fprintf('fig7: M=%3d  change 50->400 MHz = %.3f dB  (ref %.3f)  %s\n', ...
         M_vec(ii), gain_50_400, ref_gain(ii), ...
         ok_str(abs(gain_50_400 - ref_gain(ii)) < tol_dB));
 end
@@ -188,7 +188,7 @@ legend(ax, [h32, h64, h128], ...
 % =========================================================================
 %  8.  Export PDF
 % =========================================================================
-pdf_path = fullfile(script_dir, 'fig7_crb_geodiv_bw.pdf');
+pdf_path = fullfile(script_dir, 'fig7_crb_r_bw_m.pdf');
 exportgraphics(fig, pdf_path, 'ContentType', 'vector');
 fprintf('fig7: saved to %s\n', pdf_path);
 
@@ -199,4 +199,4 @@ function s = ok_str(flag)
 if flag, s = 'OK'; else, s = '*** ANCHOR MISMATCH ***'; end
 end
 
-end  % function fig7_crb_geodiv_bw
+end  % function fig7_crb_r_bw_m

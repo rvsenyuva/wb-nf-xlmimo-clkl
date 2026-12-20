@@ -33,7 +33,7 @@ function pass = new5pl_gate(mode, label, new_csv, varargin)
 %  Model: diagnostics/t63_g3_gate.m (T-63). Pilot of O-3 (paperC-lab
 %  sessions/2026-11-13_NEW5PL, SPEC_NEW5PL.md; mode cta: NEW5AM).
 %
-%  DRAFT. This file was written as text. It has not been parsed or run.
+%  Written as text; run 2026-11-18 and 2026-11-19 at commit 9a6cd87 of this repository.
 %  Base MATLAB only. 7-bit ASCII.
 
 narginchk(4, 7);

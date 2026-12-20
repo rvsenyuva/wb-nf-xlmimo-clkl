@@ -1,0 +1,5 @@
+snr_dB_text,snr_dB,family,n_trials,statistic,parameter,value,unit
+10,10,trial_matched,600,quantile_nearest_rank_of_sqrt_of_per_trial_range_variance_bound,50,0.020911501943444082,m
+10,10,trial_matched,600,quantile_nearest_rank_of_sqrt_of_per_trial_range_variance_bound,95,0.082156608146039256,m
+10,10,trial_matched,600,top_group_size_in_trials,5,30,count
+10,10,trial_matched,600,share_of_the_mean_range_variance_bound_in_the_top_group_of_trials,5,0.42999120173596506,dimensionless
