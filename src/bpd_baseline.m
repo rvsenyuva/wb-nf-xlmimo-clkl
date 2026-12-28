@@ -95,6 +95,11 @@ function [theta_hat, r_hat, alpha_hat, diag_info] = bpd_baseline(X_full, params)
 %                      selection (Section 5b)          (default true)
 %                      When true, alpha_hat uses gain_polished instead of
 %                      gain_store; res_norm_polished column added to CSV.
+%    bpd_atoms       : char, how the atom of a grid node at subcarrier k is
+%                      formed (RSPEC R-1). 'lookup' (default): the carrier
+%                      atom at the index pair of Section 3. 'direct': the
+%                      atom of the node itself at alpha_k_vec(k); Section 3
+%                      is then not used.
 %
 %  OUTPUTS
 %  -------
@@ -152,6 +157,13 @@ if isfield(params,'bpd_csv_path');     csv_path    = params.bpd_csv_path;
 else;                                  csv_path    = 'bpd_baseline_diag.csv'; end
 if isfield(params,'bpd_do_ls_polish'); do_ls_polish = params.bpd_do_ls_polish;
 else;                                  do_ls_polish = true;          end
+atoms_mode = 'lookup';                 % RSPEC R-1: the default is the old form
+if isfield(params, 'bpd_atoms') && ~isempty(params.bpd_atoms)
+    atoms_mode = char(params.bpd_atoms);
+end
+assert(any(strcmp(atoms_mode, {'lookup', 'direct'})), ...
+    'bpd_baseline: params.bpd_atoms must be ''lookup'' or ''direct''.');
+do_direct = strcmp(atoms_mode, 'direct');
 
 assert(M_in == M, ...
     'bpd_baseline: X_full dim 1 = %d but params.M = %d', M_in, M);
@@ -215,6 +227,12 @@ Psi_tensor = Psi_tensor ./ norms3;
 
 % Column order: angle-major  j = (nd-1)*G_theta + na
 Psi_mat = reshape(Psi_tensor, M, G_theta * G_r);      % M x (G_theta*G_r)
+
+% RSPEC R-1: the carrier phases of the same nodes in the same column order.
+% The atoms at subcarrier k are exp(1j * alpha_k(k) * phase_mat) / sqrt(M).
+if do_direct
+    phase_mat = reshape(phase_tensor, M, G_theta * G_r);   % M x (G_theta*G_r)
+end
 
 % =========================================================================
 %  SECTION 3: BILINEAR PATTERN INDEX MAPS
@@ -304,6 +322,16 @@ for l = 1:d_max
 
     for k = 1:K_s
         Rk = R_tensor(:, :, k);                    % M x N_in
+
+        % RSPEC R-1: every atom of the grid scaled at its own subcarrier.
+        % Formed here for one subcarrier at a time: all K_s dictionaries
+        % would take 16 MiB per subcarrier on the 128 x 128 grid.
+        if do_direct
+            Psi_k  = exp(1j * (alpha_k(k) * phase_mat)) / sqrt(M);
+            ProjRk = Psi_k' * Rk;                  % (G_theta*G_r) x N_in
+            T      = T + reshape(sum(abs(ProjRk).^2, 2), G_theta, G_r);
+            continue
+        end
 
         % Batched matched filter: (G_theta*G_r) x N_in
         ProjRk = Psi_mat' * Rk;

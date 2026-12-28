@@ -100,6 +100,19 @@ function [theta_hat, r_hat, p_hat, N0_hat, info] = ...
 %    P.ablation_multi_start    -- legacy alias: false => use_multi_start=false
 %                                 (otherwise multi-start is ON by default)
 %
+%  OPTIONAL RSPEC SWITCHES (absent or empty: the behavior of commit 8a6b437)
+%    P.clkl_rules      -- 'v1' (default) | 'v2'. 'v2': a line search that
+%                         meets no decrease is not accepted, in the main loop
+%                         and in the multi-start screen (the iterate stays and
+%                         the loop ends); at zero power the start is returned;
+%                         equal minima of Phase D are taken in the order C, B, A
+%    P.clkl_range_rule -- 'free' (default, with 'v1' only) | 'box' | 'start'
+%                         (with 'v2'): which candidates of Phase D may be
+%                         returned; see select_candidate below
+%    P.dump_stages     -- true: info.stage holds the stages of this call
+%    P.clkl_loop_scan  -- true: the scan is run once more, seeded from the end
+%                         of the main loop; logged in info.stage, never returned
+%
 %  OUTPUTS
 %    theta_hat : d x 1  estimated angles [rad]
 %    r_hat     : d x 1  estimated ranges [m]
@@ -147,6 +160,26 @@ end
 abl_noscan  = isfield(P, 'ablation_skip_scan')    && P.ablation_skip_scan;
 abl_ponly   = isfield(P, 'ablation_joint_update') && ~P.ablation_joint_update;
 
+% RSPEC switches; the defaults are the old behavior
+rules_v2   = false;
+range_rule = 'free';
+if isfield(P, 'clkl_rules') && ~isempty(P.clkl_rules)
+    assert(any(strcmp(char(P.clkl_rules), {'v1', 'v2'})), ...
+        'wb_clkl_driver: P.clkl_rules must be ''v1'' or ''v2''.');
+    rules_v2 = strcmp(char(P.clkl_rules), 'v2');
+end
+if isfield(P, 'clkl_range_rule') && ~isempty(P.clkl_range_rule)
+    range_rule = char(P.clkl_range_rule);
+end
+assert(any(strcmp(range_rule, {'free', 'box', 'start'})), ...
+    'wb_clkl_driver: P.clkl_range_rule must be ''free'', ''box'' or ''start''.');
+assert(rules_v2 ~= strcmp(range_rule, 'free'), ...
+    'wb_clkl_driver: ''free'' goes with ''v1'', ''box'' and ''start'' go with ''v2''.');
+log_stages = isfield(P, 'dump_stages')    && P.dump_stages;
+loop_scan  = isfield(P, 'clkl_loop_scan') && P.clkl_loop_scan;
+assert(~(rules_v2 || log_stages) || ~abl_noscan, ...
+    'wb_clkl_driver: the RSPEC switches are not defined with ablation_skip_scan.');
+
 % =========================================================================
 %  PHASE A -- INITIALISATION
 % =========================================================================
@@ -188,10 +221,11 @@ eta = [omega_init; kappa_init; p_init_val; N0_init];
 % --- Multi-start screen (Component 2) ---
 best_start_idx = 1;
 L_hist_ms      = [];
+ms_log         = zeros(1, 3);   % RSPEC R-8: counters of the screen
 if P.use_multi_start
-    [eta, N0_init, best_start_idx, L_hist_ms] = multi_start_select( ...
+    [eta, N0_init, best_start_idx, L_hist_ms, ms_log] = multi_start_select( ...
         R_hat_cell, W_comb, P, eta, N0_init, omega_init, kappa_init, ...
-        d, c_lin, c_quad, theta_init, r_init, abl_ponly);
+        d, c_lin, c_quad, theta_init, r_init, abl_ponly, rules_v2);
 end
 
 % =========================================================================
@@ -211,6 +245,11 @@ converged = false;
 n_iter    = 0;
 min_iter  = 3;    % D6: consecutive convergence guard
 consec    = 0;
+ls_fail   = 0;    % RSPEC R-8: line searches in which no trial step passed
+ls_acc    = 0;    %   those whose last trial step was accepted all the same
+n_rise    = 0;    %   iterations after which the objective was higher
+stop_code = 4;    %   1 tolerance, 2 zero gradient, 3 failed search, 4 max_iter
+L_loop0   = L_curr;   % objective at the start of the main loop
 
 for t = 1:P.max_iter
 
@@ -229,6 +268,7 @@ for t = 1:P.max_iter
     if suff_dec < 1e-15
         % Gradient effectively zero
         converged = true;
+        stop_code = 2;
         L_hist(t) = L_curr;
         n_iter    = t;
         break;
@@ -237,6 +277,7 @@ for t = 1:P.max_iter
     % Armijo backtracking
     alpha  = alpha0;
     L_prev = L_curr;
+    ls_ok  = false;   % RSPEC R-3: true once a trial step passes
 
     for ls = 1:25
         eta_try                = eta - alpha * dir;
@@ -246,15 +287,34 @@ for t = 1:P.max_iter
         [L_try, ~, ~] = wb_clkl_estimator(eta_try, R_hat_cell, W_comb, P);
 
         if L_try <= L_prev - P.ls_sigma * alpha * suff_dec
+            ls_ok = true;
             break;
         end
         alpha = alpha * P.ls_beta;
+    end
+
+    if ~ls_ok
+        ls_fail = ls_fail + 1;
+        if rules_v2
+            % RSPEC R-3: no trial step met the decrease. The iterate stays
+            % and the loop ends: direction, first step and step sequence
+            % depend on the iterate alone, so the next search would be this
+            % one again.
+            stop_code = 3;
+            L_hist(t) = L_curr;
+            n_iter    = t;
+            break;
+        end
+        ls_acc = ls_acc + 1;
     end
 
     eta    = eta_try;
     L_prev = L_curr;
 
     [L_curr, grad_L, ~] = wb_clkl_estimator(eta, R_hat_cell, W_comb, P);
+    if L_curr > L_prev
+        n_rise = n_rise + 1;   % RSPEC R-8 (logging only)
+    end
 
     L_hist(t) = L_curr;
     n_iter    = t;
@@ -267,6 +327,7 @@ for t = 1:P.max_iter
     end
     if consec >= min_iter
         converged = true;
+        stop_code = 1;
         break;
     end
 end
@@ -291,6 +352,7 @@ u_scan    = linspace(P.u_min,    P.u_max,    Q_scan_u);
 % Seed from BPD warm-start (D5)
 theta_ref = theta_init;
 u_ref     = u_init;
+theta_p1  = theta_init;   % RSPEC R-7: angle after pass 1, at the start's range
 
 if ~abl_noscan
 
@@ -336,6 +398,9 @@ if ~abl_noscan
                 end
                 [~, bi]        = max(sc);
                 theta_ref(ell) = th_scan(bi);
+                if pass == 1
+                    theta_p1(ell) = theta_ref(ell);   % RSPEC R-7 (logging only)
+                end
 
             else
                 % ---------------------------------------------------------
@@ -434,6 +499,24 @@ else
     [L_C, ~, ~] = wb_clkl_estimator(eta_C, R_hat_cell, W_comb, P);
     % Three-way argmin selection (replaces 2-way L_A vs L_B)
     [~, sel_idx] = min([L_A, L_B, L_C]);
+    % RSPEC R-3, R-4: what each range rule would return, from the same three
+    % values; one of them replaces the selection above under 'v2'.
+    if rules_v2 || log_stages
+        r_lim      = [P.r_lo_fac, P.r_hi_fac] * P.r_RD;
+        A_in       = range_in_box(u_ref,  r_lim);
+        start_in   = range_in_box(u_init, r_lim);
+        zero_power = all(p_ref(:) <= 0);
+        sel_free   = select_candidate([L_A, L_B, L_C], 'free',  A_in, zero_power);
+        sel_box    = select_candidate([L_A, L_B, L_C], 'box',   A_in, zero_power);
+        sel_start  = select_candidate([L_A, L_B, L_C], 'start', A_in, zero_power);
+        if rules_v2
+            if strcmp(range_rule, 'box')
+                sel_idx = sel_box;
+            else
+                sel_idx = sel_start;
+            end
+        end
+    end
     switch sel_idx
         case 1   % Cand A: Phase-C theta + Phase-C u
             theta_hat = theta_out;
@@ -459,6 +542,58 @@ info.N0_init    = N0_init;
 info.converged  = converged;
 info.best_start = best_start_idx;
 info.L_hist_ms  = L_hist_ms;
+
+% RSPEC R-7, R-8: the stages of this call for one path, as real scalars. Only
+% written with P.dump_stages; nothing here is read by the lines above.
+if log_stages
+    assert(d == 1, 'wb_clkl_driver: P.dump_stages is defined for one path only.');
+    g = struct();
+    g.ms_ls_fail        = ms_log(1);
+    g.ms_ls_acc         = ms_log(2);
+    g.ms_rise           = ms_log(3);
+    g.L_loop_start      = L_loop0;
+    g.L_loop_end        = L_curr;
+    g.stop_code         = stop_code;
+    g.ls_fail           = ls_fail;
+    g.ls_acc            = ls_acc;
+    g.n_rise            = n_rise;
+    g.loop_omega        = eta(1);              % as the loop holds them, not clamped
+    g.loop_kappa        = eta(2);
+    g.loop_theta_deg    = theta_phB * 180/pi;  % as the objective reads them
+    g.loop_r_m          = 1 / u_phB;
+    g.scan_p1_theta_deg = theta_p1 * 180/pi;
+    g.scan_theta_deg    = theta_ref * 180/pi;
+    g.scan_r_m          = 1 / u_ref;
+    g.L_A               = L_A;
+    g.L_B               = L_B;
+    g.L_C               = L_C;
+    g.L_B_p1            = kl_at(theta_p1, u_init, p_ref, N0_converged, ...
+                                c_lin, c_quad, R_hat_cell, W_comb, P);
+    g.A_in_box          = double(A_in);
+    g.start_in_box      = double(start_in);
+    g.zero_power        = double(zero_power);
+    g.n_min             = sum([L_A, L_B, L_C] == min([L_A, L_B, L_C]));
+    g.sel_free          = sel_free;
+    g.sel_box           = sel_box;
+    g.sel_start         = sel_start;
+    g.sel_ret           = sel_idx;             % 1 A, 2 B, 3 C, as returned
+    g.lscan_theta_deg   = NaN;
+    g.lscan_r_m         = NaN;
+    g.L_A_lscan         = NaN;
+    g.L_B_lscan         = NaN;
+    if loop_scan
+        % variant (ii) of T-64: the four passes seeded from the loop
+        [theta_ls, u_ls]  = scan_from_seed(R_hat_cell, W_comb, P, ...
+                                           theta_phB, u_phB, th_scan, u_scan);
+        g.lscan_theta_deg = theta_ls * 180/pi;
+        g.lscan_r_m       = 1 / u_ls;
+        g.L_A_lscan       = kl_at(theta_ls, u_ls, p_ref, N0_converged, ...
+                                  c_lin, c_quad, R_hat_cell, W_comb, P);
+        g.L_B_lscan       = kl_at(theta_ls, u_init, p_ref, N0_converged, ...
+                                  c_lin, c_quad, R_hat_cell, W_comb, P);
+    end
+    info.stage = g;
+end
 
 end  % wb_clkl_driver
 
@@ -541,9 +676,9 @@ end
 %
 %  P.n_ms_starts is silently clamped to <=4 (canonical set size).
 % =========================================================================
-function [eta_best, N0_out, best_idx, L_hist_ms] = multi_start_select( ...
+function [eta_best, N0_out, best_idx, L_hist_ms, ms_log] = multi_start_select( ...
     R_hat_cell, W_comb, P, eta_bpd, N0_in, omega_init, kappa_init, ...
-    d, c_lin, c_quad, theta_init, r_init, abl_ponly) %#ok<INUSD>
+    d, c_lin, c_quad, theta_init, r_init, abl_ponly, rules_v2) %#ok<INUSD>
 
 n_short      = P.short_iter_ms;
 eps_prec     = 1e-6;
@@ -595,6 +730,7 @@ p_init0 = eta_bpd(2*d+1 : 3*d);
 L_hist_ms = nan(n_short, n_starts);
 eta_after = cell(n_starts, 1);
 L_final   = inf(n_starts, 1);
+ms_log    = zeros(1, 3);   % RSPEC R-8: failed searches, accepted ones, rises
 
 % --- Run short Phase B trial from each candidate -----------------------
 for si = 1:n_starts
@@ -634,6 +770,7 @@ for si = 1:n_starts
         alpha   = alpha0;
         L_ref   = L_curr_si;
         eta_try = eta_si;            % init for safety if line search fails
+        ls_ok   = false;             % RSPEC R-3: true once a trial step passes
 
         for ls = 1:25
             eta_try                = eta_si - alpha * dir;
@@ -643,9 +780,21 @@ for si = 1:n_starts
             [L_try, ~, ~] = wb_clkl_estimator(eta_try, R_hat_cell, W_comb, P);
 
             if L_try <= L_ref - P.ls_sigma * alpha * suff_dec
+                ls_ok = true;
                 break;
             end
             alpha = alpha * P.ls_beta;
+        end
+
+        if ~ls_ok
+            ms_log(1) = ms_log(1) + 1;
+            if rules_v2
+                % RSPEC R-3: as in the main loop; the iterate stays, the
+                % short run of this start ends, the rest of its row is frozen
+                L_hist_ms(tt:end, si) = L_curr_si;
+                break;
+            end
+            ms_log(2) = ms_log(2) + 1;
         end
 
         eta_si    = eta_try;
@@ -653,6 +802,9 @@ for si = 1:n_starts
 
         [L_curr_si, grad_curr, ~] = wb_clkl_estimator(eta_si, ...
                                                       R_hat_cell, W_comb, P);
+        if L_curr_si > L_prev_si
+            ms_log(3) = ms_log(3) + 1;   % RSPEC R-8 (logging only)
+        end
 
         L_hist_ms(tt, si) = L_curr_si;
 
@@ -680,4 +832,92 @@ end
 eta_best      = eta_after{best_idx};
 N0_out        = max(1e-12, eta_best(3*d+1));
 
+end
+
+
+% =========================================================================
+%  LOCAL: select_candidate   (RSPEC R-3, R-4)
+%
+%  Which of the three candidates of Phase D is returned: 1 = A (angle and
+%  range of the scan), 2 = B (angle of the scan, range of the start), 3 = C
+%  (the start). L_ABC holds their objective values.
+%    rule 'free'   all three may be returned
+%    rule 'box'    A may be returned if its range, the scan's, lies in the box
+%    rule 'start'  A may not be returned: the range stays the start's
+%  Zero power: the objective does not depend on the geometry, so it decides
+%  nothing; C is returned. Equal minima: the first in the order C, B, A, so
+%  the start stays unless another candidate is strictly lower. If no value is
+%  finite, C is returned. The rules bind the scan's range only: the start's is
+%  the input of the call (WB-BPD's lies in the box by its grid).
+% =========================================================================
+function sel = select_candidate(L_ABC, rule, A_in, zero_power)
+sel = 3;
+if zero_power
+    return;
+end
+if strcmp(rule, 'free')
+    adm = [true, true, true];
+elseif strcmp(rule, 'box')
+    adm = [A_in, true, true];
+elseif strcmp(rule, 'start')
+    adm = [false, true, true];
+else
+    error('select_candidate: unknown rule %s.', rule);
+end
+ord              = [3, 2, 1];
+L_ord            = L_ABC(ord);
+L_ord(~adm(ord)) = Inf;
+[L_min, i_min]   = min(L_ord);     % first minimum; NaN is skipped by min
+if isfinite(L_min)
+    sel = ord(i_min);
+end
+end
+
+
+% =========================================================================
+%  LOCAL: range_in_box   (RSPEC R-4)
+%  True if every range 1/u lies in [r_lim(1), r_lim(2)]. The relative margin
+%  of 1e-9 covers rounding: both edges of the box are nodes of the u-scan.
+% =========================================================================
+function tf = range_in_box(u, r_lim)
+r  = 1 ./ u(:);
+tf = all(r >= r_lim(1) * (1 - 1e-9)) && all(r <= r_lim(2) * (1 + 1e-9));
+end
+
+
+% =========================================================================
+%  LOCAL: kl_at   (RSPEC R-7)  the KL objective at one geometry
+% =========================================================================
+function L = kl_at(theta, u, p, N0, c_lin, c_quad, R_hat_cell, W_comb, P)
+eta_g     = [c_lin * cos(theta(:)); ...
+             c_quad * sin(theta(:)).^2 .* u(:); p(:); N0];
+[L, ~, ~] = wb_clkl_estimator(eta_g, R_hat_cell, W_comb, P);
+end
+
+
+% =========================================================================
+%  LOCAL: scan_from_seed   (RSPEC R-7, variant (ii) of T-64)
+%  The four passes of Phase C for one path, seeded from (theta, u).
+% =========================================================================
+function [theta, u] = scan_from_seed(R_hat_cell, W_comb, P, theta, u, th_scan, u_scan)
+assert(P.d == 1, 'scan_from_seed: defined for one path only.');
+for pass = 1:4
+    on_theta = (mod(pass, 2) == 1);
+    sc       = 0;
+    for k = 1:P.K_s
+        R_k = (R_hat_cell{k} + R_hat_cell{k}') / 2;
+        if on_theta
+            Ds = scan_atoms_theta(th_scan, u, P.alpha_k_vec(k), W_comb, P.M, P);
+        else
+            Ds = scan_atoms_u(u_scan, theta, P.alpha_k_vec(k), W_comb, P.M, P);
+        end
+        sc = sc + real(sum(conj(Ds) .* (R_k * Ds), 1));
+    end
+    [~, bi] = max(sc);
+    if on_theta
+        theta = th_scan(bi);
+    else
+        u = u_scan(bi);
+    end
+end
 end

@@ -185,6 +185,16 @@ fprintf('[MC] NEW5PL flags: clkl_start = %s, skip_scan = %d, gen_fresnel = %d\n'
     clkl_start_log, skip_scan_log, gen_fresnel_log);
 
 % =========================================================================
+%  RSPEC SWITCHES (repairs of the estimators, stage log, fixed-tone sweep).
+%  A switch that is absent or empty takes its old value; with all of them at
+%  the old values the numerical path is the one of commit 8a6b437. The values
+%  are written back into P, so every worker holds them.
+% =========================================================================
+[P, rsw] = rspec_switches(P, sweep_type, ...
+    new5pl_default && skip_scan_log == 0 && ~P.use_quadriga_channel ...
+    && ~P.use_riviello_snr_axis);
+
+% =========================================================================
 %  CSV HEADER
 % =========================================================================
 write_csv_header(csv_path, sweep_type);
@@ -211,6 +221,9 @@ for s = 1 : n_sweep
         B_s        = sweep_vec(s);
         P_s.B      = B_s;
         P_s.K_s    = min(round(B_s / Delta_f_fixed), 512);
+        if P.bw_fixed_Ks > 0
+            P_s.K_s = P.bw_fixed_Ks;   % RSPEC R-6 (c): fixed number of tones
+        end
         P_s.Delta_f = B_s / P_s.K_s;
         k_idx      = (-(P_s.K_s/2) : (P_s.K_s/2 - 1)).';
         P_s.alpha_k_vec = 1 + k_idx * P_s.Delta_f / P_s.fc;
@@ -294,6 +307,10 @@ for s = 1 : n_sweep
     b4_N0_end     = nan(1, N_MC);       % noise level at the end of the main loop
     b4_flags      = nan(5, N_MC);       % five 0/1 flags of the returned estimate
 
+    % RSPEC log. Logging only: one struct of real scalars per trial when
+    % P.dump_stages is true, else empty; never read by any estimator.
+    stg_all = cell(N_MC, 1);
+
     % Method runtimes [s]
     rt_B1 = nan(1, N_MC);
     rt_B2 = nan(1, N_MC);
@@ -336,6 +353,7 @@ for s = 1 : n_sweep
         b4_p_end(:, mc)     = res.p_end;        % NEW5PL (logging only)
         b4_N0_end(mc)       = res.N0_end;       % NEW5PL (logging only)
         b4_flags(:, mc)     = res.flags;        % NEW5PL (logging only)
+        stg_all{mc}         = res.stg;          % RSPEC (logging only)
 
         rt_B1(mc) = res.rt_B1;
         rt_B2(mc) = res.rt_B2;
@@ -468,6 +486,16 @@ for s = 1 : n_sweep
                 b4_flags(4,mc_w), b4_flags(5,mc_w));
         end
         fclose(fid_t);
+    end
+
+    % ------------------------------------------------------------------
+    %  5d. RSPEC stage log, one row per trial. OFF by default; additive only.
+    % ------------------------------------------------------------------
+    if P_s.dump_stages
+        write_stage_rows(fullfile(out_dir, ...
+            sprintf('mc_%s_stages_%s.csv', sweep_type, date_str)), stg_all, ...
+            [sweep_vec(s), SNR_dB_s, P_s.B, P_s.K_s, P_s.Delta_f], ...
+            rsw, mc_seed_base);
     end
 
     % ------------------------------------------------------------------
@@ -789,7 +817,211 @@ if all(isfinite(th_B4)) && all(isfinite(r_B4))
                                  sprintf('%.10g', r_init(1))));
 end
 
+% ---- RSPEC: stage log and second chain (P.dump_stages) -------------------
+% Nothing here is read by any estimator above. The second chain is the same
+% call of wb_clkl_driver from a start that uses compressed data only: the
+% estimate of the MUSIC-type comparator, with the fallback of the NEW5PL
+% block above when that estimate is not finite.
+res.stg = [];
+if isfield(P, 'dump_stages') && P.dump_stages
+    g = struct();
+    g.theta_true_deg = theta_gen(1) * 180/pi;
+    g.r_true_m       = r_gen(1);
+    g.B1_theta_deg   = th_B1(1) * 180/pi;    % WB-BPD
+    g.B1_r_m         = r_B1(1);
+    g.B2_theta_deg   = th_B2(1) * 180/pi;    % WB-P-SOMP
+    g.B2_r_m         = r_B2(1);
+    g.B5_theta_deg   = th_B5(1) * 180/pi;    % WB-DL-OMP
+    g.B5_r_m         = r_B5(1);
+    g.B1_runtime_s   = res.rt_B1;
+    g.B2_runtime_s   = res.rt_B2;
+    g.B5_runtime_s   = res.rt_B5;
+    g = add_chain(g, 'c1_', info_B4, start_used, theta_init, r_init, ...
+                  th_B4, r_B4, p_B4, N0_B4, res.rt_B4, P);
+    if strcmp(P.clkl_second_start, 'music')
+        th_ms = NaN;
+        r_ms  = NaN;
+        t0 = tic;
+        try
+            [th_ms, r_ms] = new5pl_music_start(Y_full, W_comb, P);
+        catch ME
+            warning('run_one_realisation:music_start_failed', ...
+                'Comparator start failed (seed=%d): %s', mc_seed, ME.message);
+        end
+        rt_ms = toc(t0);
+        if isscalar(th_ms) && isscalar(r_ms) && isreal(th_ms) && isreal(r_ms) ...
+                && isfinite(th_ms) && isfinite(r_ms)
+            th_s2   = th_ms;
+            r_s2    = r_ms;
+            used_s2 = 4;                      % comparator
+        elseif all(isfinite(th_B2)) && all(isfinite(r_B2))
+            th_s2   = th_B2(:);
+            r_s2    = r_B2(:);
+            used_s2 = 2;                      % WB-P-SOMP
+        else
+            th_s2   = repmat((P.theta_lo + P.theta_hi)/2, P.d, 1);
+            r_s2    = repmat(P.r_RD * (P.r_lo_fac + P.r_hi_fac)/2, P.d, 1);
+            used_s2 = 3;                      % midpoint of the box
+        end
+        th_c2   = nan(P.d, 1);
+        r_c2    = nan(P.d, 1);
+        p_c2    = nan(P.d, 1);
+        N0_c2   = NaN;
+        info_c2 = struct();
+        t0 = tic;
+        try
+            [th_c2, r_c2, p_c2, N0_c2, info_c2] = wb_clkl_driver( ...
+                R_hat_cell, W_comb, th_s2, r_s2, p_init, P);
+        catch ME
+            warning('run_one_realisation:clkl_second_failed', ...
+                'WB-CL-KL, second start, failed (seed=%d): %s', mc_seed, ME.message);
+        end
+        rt_c2 = toc(t0);
+        g.music_theta_deg = th_ms * 180/pi;   % comparator, as it returns
+        g.music_r_m       = r_ms;
+        g.music_runtime_s = rt_ms;
+        g = add_chain(g, 'c2_', info_c2, used_s2, th_s2, r_s2, ...
+                      th_c2, r_c2, p_c2, N0_c2, rt_c2, P);
+    end
+    res.stg = g;
+end
+
 end  % run_one_realisation
+
+
+% =========================================================================
+%  RSPEC HELPERS (switches and stage log)
+% =========================================================================
+function [P, rsw] = rspec_switches(P, sweep_type, plain_run)
+%RSPEC_SWITCHES  Default, check and print the RSPEC switches.
+%  rsw holds their numeric codes in the order of the sw_ columns of the stage
+%  file. plain_run is false when a flag of an earlier pilot is set.
+P.bpd_atoms         = switch_value(P, 'bpd_atoms',         {'lookup', 'direct'});
+P.psomp_norm        = switch_value(P, 'psomp_norm',        {'none', 'per_tone'});
+P.clkl_rules        = switch_value(P, 'clkl_rules',        {'v1', 'v2'});
+P.clkl_range_rule   = switch_value(P, 'clkl_range_rule',   {'free', 'box', 'start'});
+P.clkl_second_start = switch_value(P, 'clkl_second_start', {'none', 'music'});
+if ~isfield(P, 'bw_fixed_Ks') || isempty(P.bw_fixed_Ks)
+    P.bw_fixed_Ks = 0;
+end
+if ~isfield(P, 'clkl_loop_scan') || isempty(P.clkl_loop_scan)
+    P.clkl_loop_scan = false;
+end
+if ~isfield(P, 'dump_stages') || isempty(P.dump_stages)
+    P.dump_stages = false;
+end
+
+Ks_f = P.bw_fixed_Ks;
+assert(isnumeric(Ks_f) && isscalar(Ks_f) && Ks_f >= 0 && Ks_f <= 512 ...
+    && mod(Ks_f, 2) == 0, ...
+    'rspec_switches: P.bw_fixed_Ks must be 0 or an even number up to 512.');
+rsw = [double(strcmp(P.bpd_atoms, 'direct')), ...
+       double(strcmp(P.psomp_norm, 'per_tone')), ...
+       1 + double(strcmp(P.clkl_rules, 'v2')), ...
+       find(strcmp(P.clkl_range_rule, {'free', 'box', 'start'})) - 1, ...
+       double(Ks_f), ...
+       double(strcmp(P.clkl_second_start, 'music')), ...
+       double(P.clkl_loop_scan)];
+
+all_old = isequal(rsw, [0, 0, 1, 0, 0, 0, 0]) && ~P.dump_stages;
+assert(all_old || (plain_run && P.d == 1), ...
+    'rspec_switches: the RSPEC switches are not defined with the flags of an earlier pilot, or for more than one path.');
+assert(all_old || any(strcmp(sweep_type, {'snr', 'bandwidth'})), ...
+    'rspec_switches: the RSPEC switches are defined for the sweeps ''snr'' and ''bandwidth''.');
+assert(strcmp(P.clkl_rules, 'v1') == strcmp(P.clkl_range_rule, 'free'), ...
+    'rspec_switches: ''free'' goes with ''v1'', ''box'' and ''start'' go with ''v2''.');
+assert(Ks_f == 0 || strcmp(sweep_type, 'bandwidth'), ...
+    'rspec_switches: P.bw_fixed_Ks is defined for the sweep ''bandwidth''.');
+assert(strcmp(P.clkl_second_start, 'none') || strcmp(sweep_type, 'snr'), ...
+    'rspec_switches: P.clkl_second_start is defined for the sweep ''snr''.');
+assert(P.dump_stages || (rsw(6) == 0 && rsw(7) == 0), ...
+    'rspec_switches: the second start and the second scan need P.dump_stages.');
+
+fprintf(['[MC] RSPEC switches: bpd_atoms = %s, psomp_norm = %s, clkl_rules = %s, ' ...
+    'clkl_range_rule = %s, bw_fixed_Ks = %d, clkl_second_start = %s, ' ...
+    'clkl_loop_scan = %d, dump_stages = %d\n'], ...
+    P.bpd_atoms, P.psomp_norm, P.clkl_rules, P.clkl_range_rule, Ks_f, ...
+    P.clkl_second_start, double(P.clkl_loop_scan), double(P.dump_stages));
+end  % rspec_switches
+
+
+function v = switch_value(P, name, allowed)
+%SWITCH_VALUE  Value of a text switch; the first allowed one is the default.
+v = allowed{1};
+if isfield(P, name) && ~isempty(P.(name))
+    v = char(P.(name));
+end
+assert(any(strcmp(v, allowed)), 'rspec_switches: P.%s = %s is not one of: %s.', ...
+    name, v, strjoin(allowed, ', '));
+end  % switch_value
+
+
+function g = add_chain(g, pre, info, start_used, th0, r0, th, r, p, N0, rt, P)
+%ADD_CHAIN  Fields of one run of wb_clkl_driver, with the prefix pre.
+%  The names and their order are the same in every trial, whatever failed;
+%  what is missing is NaN.
+names = {'start_used', 'start_theta_deg', 'start_r_m', ...
+    'best_start', 'ms_ls_fail', 'ms_ls_acc', 'ms_rise', ...
+    'L_loop_start', 'L_loop_end', 'n_iter', 'converged', 'stop_code', ...
+    'ls_fail', 'ls_acc', 'n_rise', ...
+    'loop_omega', 'loop_kappa', 'loop_theta_deg', 'loop_r_m', 'p_end', 'N0_end', ...
+    'scan_p1_theta_deg', 'scan_theta_deg', 'scan_r_m', ...
+    'L_A', 'L_B', 'L_C', 'L_B_p1', ...
+    'A_in_box', 'start_in_box', 'zero_power', 'n_min', ...
+    'sel_free', 'sel_box', 'sel_start', 'sel_ret', ...
+    'ret_theta_deg', 'ret_r_m', 'ret_in_box', ...
+    'lscan_theta_deg', 'lscan_r_m', 'L_A_lscan', 'L_B_lscan', 'runtime_s'};
+c = cell2struct(num2cell(nan(numel(names), 1)), names(:), 1);
+c.start_used      = start_used;
+c.start_theta_deg = th0(1) * 180/pi;
+c.start_r_m       = r0(1);
+c.p_end           = p(1);
+c.N0_end          = N0(1);
+c.ret_theta_deg   = th(1) * 180/pi;
+c.ret_r_m         = r(1);
+c.runtime_s       = rt;
+if isfinite(r(1))
+    r_lim        = [P.r_lo_fac, P.r_hi_fac] * P.r_RD;
+    c.ret_in_box = double(r(1) >= r_lim(1) * (1 - 1e-9) && r(1) <= r_lim(2) * (1 + 1e-9));
+end
+if isfield(info, 'stage')
+    c.best_start = double(info.best_start);
+    c.n_iter     = double(info.n_iter);
+    c.converged  = double(info.converged);
+    fn = fieldnames(info.stage);
+    for i = 1:numel(fn)
+        assert(isfield(c, fn{i}), 'add_chain: unknown stage field %s.', fn{i});
+        c.(fn{i}) = double(info.stage.(fn{i}));
+    end
+end
+for i = 1:numel(names)
+    g.([pre, names{i}]) = c.(names{i});
+end
+end  % add_chain
+
+
+function write_stage_rows(stage_csv, stg_all, point, rsw, seed_base)
+%WRITE_STAGE_ROWS  One row per trial of one sweep point, 17 digits a number.
+lead = {'sweep_value', 'SNR_dB', 'B_hz', 'K_s', 'Delta_f_hz', ...
+    'sw_bpd_atoms', 'sw_psomp_norm', 'sw_clkl_rules', 'sw_range_rule', ...
+    'sw_bw_fixed_Ks', 'sw_second_start', 'sw_loop_scan', ...
+    'mc_seed_base', 'mc_idx', 'mc_seed'};
+names    = [lead, fieldnames(stg_all{1}).'];
+is_new   = ~isfile(stage_csv);
+fid      = fopen(stage_csv, 'a');
+assert(fid ~= -1, 'write_stage_rows: cannot open %s.', stage_csv);
+if is_new
+    fprintf(fid, '%s\n', strjoin(names, ','));
+end
+fmt = [repmat('%.17g,', 1, numel(names) - 1), '%.17g\n'];
+for mc = 1:numel(stg_all)
+    v = cell2mat(struct2cell(stg_all{mc})).';
+    assert(isa(v, 'double') && isreal(v) && numel(v) == numel(names) - numel(lead), ...
+        'write_stage_rows: trial %d does not have the fields of the header.', mc);
+    fprintf(fid, fmt, [point, rsw, seed_base, mc, seed_base + mc, v]);
+end
+fclose(fid);
+end  % write_stage_rows
 
 
 % =========================================================================

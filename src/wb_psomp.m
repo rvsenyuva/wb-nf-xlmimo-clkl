@@ -25,6 +25,9 @@ function [theta_hat, r_hat, info] = wb_psomp(R_hat_cell, W_comb, P)
 %
 %    where d_{s,k} = W_comb' * (sqrt(M) * wb_nf_fresnel_steer(theta_s, 1/r_s, alpha_k, P))
 %
+%    With P.psomp_norm = 'per_tone' (RSPEC R-2; default 'none') each term of
+%    the sum is divided by ||d_{s,k}||^2 before it is added.
+%
 %  DEFLATION:
 %    After each OMP iteration ell, the orthogonal-projection deflation is
 %    applied PER SUBCARRIER:
@@ -116,6 +119,13 @@ d_ant    = P.d_ant;
 Q_theta  = P.Q_theta;
 K_s      = P.K_s;
 alpha_k_vec = P.alpha_k_vec(:);   % K_s x 1
+norm_mode   = 'none';             % RSPEC R-2: the default is the old score
+if isfield(P, 'psomp_norm') && ~isempty(P.psomp_norm)
+    norm_mode = char(P.psomp_norm);
+end
+assert(any(strcmp(norm_mode, {'none', 'per_tone'})), ...
+    'wb_psomp: P.psomp_norm must be ''none'' or ''per_tone''.');
+do_norm = strcmp(norm_mode, 'per_tone');
 
 % Derived geometry
 D_ap  = (M - 1) * d_ant;
@@ -240,6 +250,11 @@ for ell = 1:d_path
         % Covariance-domain score for this subcarrier
         RD_k        = Rk_res * D_k;
         score_k     = real(sum(conj(D_k) .* RD_k, 1));   % 1 x S
+        if do_norm
+            % RSPEC R-2: a Rayleigh quotient per subcarrier. The floor is
+            % the one of the power estimate in Section 3.
+            score_k = score_k ./ max(real(sum(conj(D_k) .* D_k, 1)), 1e-15);
+        end
         score_total = score_total + score_k;
     end
 
